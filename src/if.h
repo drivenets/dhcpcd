@@ -136,6 +136,7 @@ struct priv {
 struct priv {
 	int route_fd;
 	int generic_fd;
+	int addr_fd;	/* strict-checked RTM_GETADDR lookups, or -1 */
 	uint32_t route_pid;
 };
 #endif
