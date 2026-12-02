@@ -480,6 +480,7 @@ setup_priv:
 		return -1;
 
 	ctx->priv = priv;
+	priv->addr_fd = -1;
 	memset(&snl, 0, sizeof(snl));
 	priv->route_fd = if_linksocket(&snl, NETLINK_ROUTE, 0);
 	if (priv->route_fd == -1)
@@ -493,6 +494,25 @@ setup_priv:
 	priv->generic_fd = if_linksocket(&snl, NETLINK_GENERIC, 0);
 	if (priv->generic_fd == -1)
 		return -1;
+
+	/* Per-interface address lookups need strict checking, or the kernel
+	 * ignores ifa_index and dumps every address in the namespace: with
+	 * thousands of interfaces, learning addresses becomes quadratic.
+	 * Set it up here: the privsep sandbox forbids setsockopt later. */
+#ifdef NETLINK_GET_STRICT_CHK
+	memset(&snl, 0, sizeof(snl));
+	priv->addr_fd = if_linksocket(&snl, NETLINK_ROUTE, 0);
+	if (priv->addr_fd != -1) {
+		int on = 1;
+
+		if (setsockopt(priv->addr_fd, SOL_NETLINK,
+		    NETLINK_GET_STRICT_CHK, &on, sizeof(on)) == -1)
+		{
+			close(priv->addr_fd);
+			priv->addr_fd = -1;
+		}
+	}
+#endif
 
 	return 0;
 }
@@ -508,6 +528,8 @@ if_closesockets_os(struct dhcpcd_ctx *ctx)
 			close(priv->route_fd);
 		if (priv->generic_fd != -1)
 			close(priv->generic_fd);
+		if (priv->addr_fd != -1)
+			close(priv->addr_fd);
 	}
 }
 
@@ -1137,6 +1159,8 @@ if_sendnetlink(struct dhcpcd_ctx *ctx, int protocol, struct nlmsghdr *hdr,
 	switch (protocol) {
 	case NETLINK_ROUTE:
 		s = priv->route_fd;
+		if (hdr->nlmsg_type == RTM_GETADDR && priv->addr_fd != -1)
+			s = priv->addr_fd;
 		break;
 	case NETLINK_GENERIC:
 		s = priv->generic_fd;
