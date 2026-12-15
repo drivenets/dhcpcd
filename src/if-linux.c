@@ -1972,6 +1972,377 @@ __unused const struct in_addr *addr, __unused const char *alias)
 }
 #endif
 
+/*
+ * SW-339954: our own getifaddrs(3).  glibc's starts again, without limit,
+ * whenever an interface or address changed during its dumps, which blocks
+ * us for minutes while thousands of interfaces are created, and dhcpcd
+ * read the whole namespace for every new interface.
+ *
+ * With argc == -1 only the interface named by argv[0] is read.  Otherwise
+ * the namespace is read at most IFADDRS_NL_TRIES times while it keeps
+ * changing; then the last read is used, the argv interfaces it missed are
+ * read on their own, and link events correct the rest.
+ *
+ * The list matches glibc's, except that ifa_data is not set and non-IP
+ * addresses carry only their family; dhcpcd reads neither on Linux.
+ */
+#define IFADDRS_NL_TRIES	3
+#define IFADDRS_NL_HASH		256
+
+/* struct sockaddr_ll with room for long hardware addresses, as in glibc */
+struct ifaddrs_nl_sll {
+	unsigned short	sll_family;
+	unsigned short	sll_protocol;
+	int		sll_ifindex;
+	unsigned short	sll_hatype;
+	unsigned char	sll_pkttype;
+	unsigned char	sll_halen;
+	unsigned char	sll_addr[24];
+};
+
+union ifaddrs_nl_sa {
+	struct sockaddr		sa;
+	struct ifaddrs_nl_sll	sll;
+	struct sockaddr_in	sin;
+	struct sockaddr_in6	sin6;
+};
+
+struct ifaddrs_nl_ent {
+	struct ifaddrs		ifa;	/* first, freed through it */
+	union ifaddrs_nl_sa	addr, netmask, broadaddr;
+	char			name[IF_NAMESIZE + 1];
+	unsigned int		ifindex;	/* links only */
+	struct ifaddrs_nl_ent	*hnext;		/* links only */
+};
+
+struct ifaddrs_nl {
+	struct ifaddrs		*head, **tail;
+	struct ifaddrs_nl_ent	*links[IFADDRS_NL_HASH];
+	struct ifaddrs_nl_ent	*last;		/* last link read */
+	unsigned int		ifindex;	/* only this one's addresses */
+	bool			changed;	/* the namespace changed */
+	int			error;
+};
+
+void
+if_freeifaddrs_netlink(struct ifaddrs *ifa)
+{
+	struct ifaddrs *next;
+
+	for (; ifa != NULL; ifa = next) {
+		next = ifa->ifa_next;
+		free(ifa);
+	}
+}
+
+static void
+ifaddrs_nl_reset(struct ifaddrs_nl *nl)
+{
+
+	if_freeifaddrs_netlink(nl->head);
+	memset(nl, 0, sizeof(*nl));
+	nl->tail = &nl->head;
+}
+
+/*
+ * One allocation per entry: realloc(3) can use mremap(2), which the
+ * privsep sandbox does not allow.
+ */
+static struct ifaddrs_nl_ent *
+ifaddrs_nl_add(struct ifaddrs_nl *nl)
+{
+	struct ifaddrs_nl_ent *e;
+
+	if ((e = calloc(1, sizeof(*e))) == NULL) {
+		nl->error = errno;
+		return NULL;
+	}
+	*nl->tail = &e->ifa;
+	nl->tail = &e->ifa.ifa_next;
+	return e;
+}
+
+static struct ifaddrs_nl_ent *
+ifaddrs_nl_findlink(const struct ifaddrs_nl *nl, unsigned int ifindex)
+{
+	struct ifaddrs_nl_ent *e;
+
+	for (e = nl->links[ifindex % IFADDRS_NL_HASH]; e != NULL; e = e->hnext) {
+		if (e->ifindex == ifindex)
+			return e;
+	}
+	return NULL;
+}
+
+static bool
+ifaddrs_nl_haslink(const struct ifaddrs_nl *nl, const char *ifname)
+{
+	const struct ifaddrs_nl_ent *e;
+	size_t i;
+
+	for (i = 0; i < IFADDRS_NL_HASH; i++) {
+		for (e = nl->links[i]; e != NULL; e = e->hnext) {
+			if (strcmp(e->name, ifname) == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
+static void
+ifaddrs_nl_setptrs(struct ifaddrs_nl_ent *e)
+{
+
+	if (e->name[0] != '\0')
+		e->ifa.ifa_name = e->name;
+	if (e->addr.sa.sa_family != AF_UNSPEC)
+		e->ifa.ifa_addr = &e->addr.sa;
+	if (e->netmask.sa.sa_family != AF_UNSPEC)
+		e->ifa.ifa_netmask = &e->netmask.sa;
+	if (e->broadaddr.sa.sa_family != AF_UNSPEC)
+		e->ifa.ifa_broadaddr = &e->broadaddr.sa;
+}
+
+static int
+ifaddrs_nl_link(__unused struct dhcpcd_ctx *ctx, void *arg,
+    struct nlmsghdr *nlm)
+{
+	struct ifaddrs_nl *nl = arg;
+	struct ifinfomsg *ifi;
+	struct rtattr *rta;
+	size_t len, plen;
+	struct ifaddrs_nl_ent *e, **bucket;
+	struct ifaddrs_nl_sll *sll;
+
+	if (nlm->nlmsg_flags & NLM_F_DUMP_INTR)
+		nl->changed = true;
+	if (nlm->nlmsg_type != RTM_NEWLINK ||
+	    nlm->nlmsg_len < NLMSG_LENGTH(sizeof(*ifi)))
+		return 0;
+	if ((e = ifaddrs_nl_add(nl)) == NULL)
+		return -1;
+
+	ifi = NLMSG_DATA(nlm);
+	e->ifindex = (unsigned int)ifi->ifi_index;
+	e->ifa.ifa_flags = ifi->ifi_flags;
+	rta = (void *)((char *)ifi + NLMSG_ALIGN(sizeof(*ifi)));
+	len = NLMSG_PAYLOAD(nlm, sizeof(*ifi));
+	for (; RTA_OK(rta, len); rta = RTA_NEXT(rta, len)) {
+		plen = RTA_PAYLOAD(rta);
+		switch (rta->rta_type) {
+		case IFLA_ADDRESS:	/* FALLTHROUGH */
+		case IFLA_BROADCAST:
+			sll = rta->rta_type == IFLA_ADDRESS ?
+			    &e->addr.sll : &e->broadaddr.sll;
+			if (plen > sizeof(sll->sll_addr))
+				break;
+			sll->sll_family = AF_PACKET;
+			sll->sll_ifindex = ifi->ifi_index;
+			sll->sll_hatype = ifi->ifi_type;
+			sll->sll_halen = (unsigned char)plen;
+			memcpy(sll->sll_addr, RTA_DATA(rta), plen);
+			break;
+		case IFLA_IFNAME:
+			if (plen + 1 > sizeof(e->name))
+				break;
+			memcpy(e->name, RTA_DATA(rta), plen);
+			e->name[plen] = '\0';
+			break;
+		}
+	}
+	ifaddrs_nl_setptrs(e);
+	bucket = &nl->links[e->ifindex % IFADDRS_NL_HASH];
+	e->hnext = *bucket;
+	*bucket = e;
+	nl->last = e;
+	return 0;
+}
+
+static void
+ifaddrs_nl_setsa(union ifaddrs_nl_sa *sa, const struct ifaddrmsg *ifam,
+    const struct rtattr *rta)
+{
+	size_t plen = RTA_PAYLOAD(rta);
+
+	sa->sa.sa_family = ifam->ifa_family;
+	if (ifam->ifa_family == AF_INET && plen == sizeof(sa->sin.sin_addr))
+		memcpy(&sa->sin.sin_addr, RTA_DATA(rta), plen);
+	else if (ifam->ifa_family == AF_INET6 &&
+	    plen == sizeof(sa->sin6.sin6_addr))
+	{
+		memcpy(&sa->sin6.sin6_addr, RTA_DATA(rta), plen);
+		if (IN6_IS_ADDR_LINKLOCAL(&sa->sin6.sin6_addr) ||
+		    IN6_IS_ADDR_MC_LINKLOCAL(&sa->sin6.sin6_addr))
+			sa->sin6.sin6_scope_id = ifam->ifa_index;
+	}
+}
+
+static void
+ifaddrs_nl_setmask(union ifaddrs_nl_sa *sa, sa_family_t family,
+    unsigned int prefixlen)
+{
+	unsigned char *cp;
+
+	if (family == AF_INET) {
+		cp = (unsigned char *)&sa->sin.sin_addr;
+		prefixlen = MIN(prefixlen, 32);
+	} else if (family == AF_INET6) {
+		cp = (unsigned char *)&sa->sin6.sin6_addr;
+		prefixlen = MIN(prefixlen, 128);
+	} else
+		return;
+	sa->sa.sa_family = family;
+	for (; prefixlen >= NBBY; prefixlen -= NBBY)
+		*cp++ = 0xff;
+	if (prefixlen != 0)
+		*cp = (unsigned char)(0xff << (NBBY - prefixlen));
+}
+
+static int
+ifaddrs_nl_addr(__unused struct dhcpcd_ctx *ctx, void *arg,
+    struct nlmsghdr *nlm)
+{
+	struct ifaddrs_nl *nl = arg;
+	struct ifaddrmsg *ifam;
+	struct rtattr *rta;
+	size_t len, plen;
+	struct ifaddrs_nl_ent *link, *e;
+
+	if (nlm->nlmsg_flags & NLM_F_DUMP_INTR)
+		nl->changed = true;
+	if (nlm->nlmsg_type != RTM_NEWADDR ||
+	    nlm->nlmsg_len < NLMSG_LENGTH(sizeof(*ifam)))
+		return 0;
+	ifam = NLMSG_DATA(nlm);
+	/* Without strict checking the kernel ignores ifa_index. */
+	if (nl->ifindex != 0 && ifam->ifa_index != nl->ifindex)
+		return 0;
+	if ((link = ifaddrs_nl_findlink(nl, ifam->ifa_index)) == NULL) {
+		/* The interface was added after the link dump. */
+		nl->changed = true;
+		return 0;
+	}
+	if ((e = ifaddrs_nl_add(nl)) == NULL)
+		return -1;
+
+	e->ifa.ifa_flags = link->ifa.ifa_flags;
+	rta = (void *)((char *)ifam + NLMSG_ALIGN(sizeof(*ifam)));
+	len = NLMSG_PAYLOAD(nlm, sizeof(*ifam));
+	for (; RTA_OK(rta, len); rta = RTA_NEXT(rta, len)) {
+		plen = RTA_PAYLOAD(rta);
+		switch (rta->rta_type) {
+		case IFA_ADDRESS:
+			/* With IFA_LOCAL as well, this is the peer address. */
+			ifaddrs_nl_setsa(e->addr.sa.sa_family != AF_UNSPEC ?
+			    &e->broadaddr : &e->addr, ifam, rta);
+			break;
+		case IFA_LOCAL:
+			if (e->addr.sa.sa_family != AF_UNSPEC) {
+				e->broadaddr = e->addr;
+				memset(&e->addr, 0, sizeof(e->addr));
+			}
+			ifaddrs_nl_setsa(&e->addr, ifam, rta);
+			break;
+		case IFA_BROADCAST:
+			memset(&e->broadaddr, 0, sizeof(e->broadaddr));
+			ifaddrs_nl_setsa(&e->broadaddr, ifam, rta);
+			break;
+		case IFA_LABEL:
+			if (plen + 1 > sizeof(e->name))
+				break;
+			memcpy(e->name, RTA_DATA(rta), plen);
+			e->name[plen] = '\0';
+			break;
+		}
+	}
+	if (e->addr.sa.sa_family != AF_UNSPEC)
+		ifaddrs_nl_setmask(&e->netmask, e->addr.sa.sa_family,
+		    ifam->ifa_prefixlen);
+	ifaddrs_nl_setptrs(e);
+	if (e->ifa.ifa_name == NULL)
+		e->ifa.ifa_name = link->ifa.ifa_name;
+	return 0;
+}
+
+/* Read the link named ifname, or all links, and then their addresses. */
+static int
+ifaddrs_nl_read(struct dhcpcd_ctx *ctx, struct ifaddrs_nl *nl,
+    const char *ifname)
+{
+	struct {
+		struct nlmsghdr hdr;
+		union {
+			struct ifinfomsg ifi;
+			struct ifaddrmsg ifa;
+		} u;
+		char buf[RTA_SPACE(IF_NAMESIZE)];
+	} req;
+
+	memset(&req, 0, sizeof(req));
+	req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.u.ifi));
+	req.hdr.nlmsg_type = RTM_GETLINK;
+	req.hdr.nlmsg_flags = NLM_F_REQUEST;
+	if (ifname == NULL)
+		req.hdr.nlmsg_flags |= NLM_F_DUMP;
+	else if (strlen(ifname) >= IF_NAMESIZE)
+		return 0;
+	else if (add_attr_l(&req.hdr, sizeof(req), IFLA_IFNAME, ifname,
+	    (unsigned short)(strlen(ifname) + 1)) == -1)
+		return -1;
+	nl->last = NULL;
+	if (if_sendnetlink(ctx, NETLINK_ROUTE, &req.hdr,
+	    ifaddrs_nl_link, nl) == -1)
+		return ifname != NULL && errno == ENODEV ? 0 : -1;
+	if (ifname != NULL && nl->last == NULL)
+		return 0;
+
+	memset(&req, 0, sizeof(req));
+	req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.u.ifa));
+	req.hdr.nlmsg_type = RTM_GETADDR;
+	req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	nl->ifindex = ifname == NULL ? 0 : nl->last->ifindex;
+	req.u.ifa.ifa_index = nl->ifindex;
+	return if_sendnetlink(ctx, NETLINK_ROUTE, &req.hdr,
+	    ifaddrs_nl_addr, nl);
+}
+
+int
+if_getifaddrs_netlink(struct dhcpcd_ctx *ctx, struct ifaddrs **ifap,
+    int argc, char * const *argv)
+{
+	struct ifaddrs_nl nl = { .head = NULL };
+	int tries, i, r;
+
+	for (tries = 1; ; tries++) {
+		ifaddrs_nl_reset(&nl);
+		r = ifaddrs_nl_read(ctx, &nl, argc == -1 ? argv[0] : NULL);
+		if (r == -1 || nl.error != 0 || !nl.changed || argc == -1 ||
+		    tries == IFADDRS_NL_TRIES)
+			break;
+	}
+	if (r != -1 && nl.error == 0 && nl.changed && argc != -1) {
+		logwarnx("%s: interfaces changed during %d reads,"
+		    " using the last one", __func__, tries);
+		for (i = 0; r != -1 && i < argc; i++) {
+			if (!ifaddrs_nl_haslink(&nl, argv[i]))
+				r = ifaddrs_nl_read(ctx, &nl, argv[i]);
+		}
+	}
+	if (r != -1 && nl.error != 0) {
+		errno = nl.error;
+		r = -1;
+	}
+	if (r == -1) {
+		i = errno;
+		ifaddrs_nl_reset(&nl);
+		errno = i;
+		*ifap = NULL;
+		return -1;
+	}
+	*ifap = nl.head;
+	return 0;
+}
+
 #ifdef INET6
 int
 if_address6(unsigned char cmd, const struct ipv6_addr *ia)
