@@ -49,6 +49,10 @@
 #include "logerr.h"
 #include "privsep.h"
 
+#ifdef HAVE_PPOLL
+#include <poll.h>
+#endif
+
 #ifndef SUN_LEN
 #define SUN_LEN(su) \
 	    (sizeof(*(su)) - sizeof((su)->sun_path) + strlen((su)->sun_path))
@@ -598,11 +602,60 @@ control_unlink(struct dhcpcd_ctx *ctx, const char *file)
 	return retval == -1 && errno != ENOENT ? -1 : 0;
 }
 
+/* Listener events are written from the event loop, which has already exited by
+ * now, so write what is still queued. All listeners share one deadline, so a
+ * stuck or slow reader cannot keep us from exiting.
+ * Without ppoll this busy-loops until the queue or the deadline is done: the
+ * privsep seccomp filter does not allow poll, and ppoll fails in epoll builds
+ * as privsep sets RLIMIT_NOFILE to 0. */
+static void
+control_drain_listeners(struct dhcpcd_ctx *ctx)
+{
+	struct fd_list *l, *ln;
+	struct timespec now, deadline;
+#ifdef HAVE_PPOLL
+	const struct timespec interval = { .tv_nsec = 100 * 1000 * 1000 };
+	struct pollfd pfd = { .events = POLLOUT };
+#endif
+
+	if (clock_gettime(CLOCK_MONOTONIC, &deadline) == -1) {
+		logerr(__func__);
+		return;
+	}
+	deadline.tv_sec += 1;
+
+	TAILQ_FOREACH_SAFE(l, &ctx->control_fds, next, ln) {
+		if (!(l->flags & FD_OUTPUT_ONLY))
+			continue;
+		while (TAILQ_FIRST(&l->queue) != NULL) {
+			if (clock_gettime(CLOCK_MONOTONIC, &now) == -1 ||
+			    now.tv_sec > deadline.tv_sec ||
+			    (now.tv_sec == deadline.tv_sec &&
+			    now.tv_nsec >= deadline.tv_nsec))
+			{
+				logerrx("event listener fd %d: events not sent",
+				    l->fd);
+				break;
+			}
+#ifdef HAVE_PPOLL
+			/* Only to wait: the write reports any error. */
+			pfd.fd = l->fd;
+			(void)ppoll(&pfd, 1, &interval, NULL);
+#endif
+			/* frees l on failure */
+			if (control_handle_write(l) == -1)
+				break;
+		}
+	}
+}
+
 int
 control_stop(struct dhcpcd_ctx *ctx)
 {
 	int retval = 0;
 	struct fd_list *l;
+
+	control_drain_listeners(ctx);
 
 	while ((l = TAILQ_FIRST(&ctx->control_fds)) != NULL) {
 		control_free(l);
