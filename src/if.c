@@ -360,19 +360,23 @@ if_learnaddrs(struct dhcpcd_ctx *ctx, struct if_head *ifs,
 
 void if_freeifaddrs(struct dhcpcd_ctx *ctx, struct ifaddrs **ifaddrs)
 {
-#ifndef PRIVSEP_GETIFADDRS
+#if !defined(PRIVSEP_GETIFADDRS) || defined(__linux__)
 	UNUSED(ctx);
 #endif
 
 	if (ifaddrs == NULL)
 		return;
 
+#ifdef __linux__
+	if_freeifaddrs_netlink(*ifaddrs);
+#else
 #ifdef PRIVSEP_GETIFADDRS
 	if (IN_PRIVSEP(ctx))
 		free(*ifaddrs);
 	else
 #endif
 		freeifaddrs(*ifaddrs);
+#endif
 }
 
 void
@@ -475,6 +479,14 @@ if_discover(struct dhcpcd_ctx *ctx, struct ifaddrs **ifaddrs,
 	}
 	TAILQ_INIT(ifs);
 
+#ifdef __linux__
+	/* SW-339954: not glibc's, which can block for minutes. */
+	if (if_getifaddrs_netlink(ctx, ifaddrs, argc, argv) == -1) {
+		logerr("if_getifaddrs_netlink");
+		free(ifs);
+		return NULL;
+	}
+#else
 #ifdef PRIVSEP_GETIFADDRS
 	if (ctx->options & DHCPCD_PRIVSEP) {
 		if (ps_root_getifaddrs(ctx, ifaddrs) == -1) {
@@ -489,6 +501,7 @@ if_discover(struct dhcpcd_ctx *ctx, struct ifaddrs **ifaddrs,
 		free(ifs);
 		return NULL;
 	}
+#endif
 
 	for (ifa = *ifaddrs; ifa; ifa = ifa->ifa_next) {
 		if (ifa->ifa_addr != NULL) {

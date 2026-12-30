@@ -291,5 +291,8 @@ struct interface *if_findifpfromcmsg(struct dhcpcd_ctx *,
 int if_linksocket(struct sockaddr_nl *, int, int);
 int if_getnetlink(struct dhcpcd_ctx *, struct iovec *, int, int,
     int (*)(struct dhcpcd_ctx *, void *, struct nlmsghdr *), void *);
+int if_getifaddrs_netlink(struct dhcpcd_ctx *, struct ifaddrs **,
+    int, char * const *);
+void if_freeifaddrs_netlink(struct ifaddrs *);
 #endif
 #endif
