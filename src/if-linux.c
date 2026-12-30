@@ -66,6 +66,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <ctype.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -985,6 +986,21 @@ link_neigh(struct dhcpcd_ctx *ctx, __unused struct interface *ifp,
 }
 #endif
 
+/* Whether dhcpcd runs for all interfaces or was started for ifname. */
+static bool
+link_wanted(const struct dhcpcd_ctx *ctx, const char *ifname)
+{
+	int i;
+
+	if (ctx->ifc == 0)
+		return true;
+	for (i = 0; i < ctx->ifc; i++) {
+		if (fnmatch(ctx->ifv[i], ifname, 0) == 0)
+			return true;
+	}
+	return false;
+}
+
 static int
 link_netlink(struct dhcpcd_ctx *ctx, void *arg, struct nlmsghdr *nlm)
 {
@@ -1061,6 +1077,11 @@ link_netlink(struct dhcpcd_ctx *ctx, void *arg, struct nlmsghdr *nlm)
 	/* Check for a new interface */
 	ifp = if_findindex(ctx->ifaces, (unsigned int)ifi->ifi_index);
 	if (ifp == NULL) {
+		/* SW-339954: a link we were not started for would only be
+		 * kept as inactive. Reading it takes the rtnl lock, which
+		 * slows down whoever is creating thousands of links. */
+		if (!link_wanted(ctx, ifn))
+			return 0;
 #ifdef PLUGIN_DEV
 		/* If are listening to a dev manager, let that announce
 		 * the interface rather than the kernel. */
